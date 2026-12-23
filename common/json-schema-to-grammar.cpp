@@ -4,6 +4,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <regex>
@@ -355,6 +356,96 @@ static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
     return 2 + n_hex;
 }
 
+static bool is_pattern_shorthand(char c) {
+    return c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S';
+}
+
+static bool is_negated_pattern_shorthand(char c) {
+    return c == 'D' || c == 'W' || c == 'S';
+}
+
+static const char * pattern_shorthand_class(char c) {
+    switch (c) {
+        case 'd': case 'D': return "0-9";
+        case 'w': case 'W': return "A-Za-z0-9_";
+        case 's': case 'S': return " \\t\\n\\r\\x0B\\x0C";
+        default: return "";
+    }
+}
+
+static std::array<bool, 128> pattern_shorthand_set(char c) {
+    std::array<bool, 128> set = {};
+    switch (c) {
+        case 'd': case 'D':
+            for (int ch = '0'; ch <= '9'; ch++) {
+                set[ch] = true;
+            }
+            break;
+        case 'w': case 'W':
+            for (int ch = 'a'; ch <= 'z'; ch++) {
+                set[ch] = true;
+            }
+            for (int ch = 'A'; ch <= 'Z'; ch++) {
+                set[ch] = true;
+            }
+            for (int ch = '0'; ch <= '9'; ch++) {
+                set[ch] = true;
+            }
+            set['_'] = true;
+            break;
+        case 's': case 'S':
+            set[' '] = true;
+            set['\t'] = true;
+            set['\n'] = true;
+            set['\r'] = true;
+            set[0x0B] = true;
+            set[0x0C] = true;
+            break;
+    }
+    return set;
+}
+
+static std::string pattern_ascii_set_to_class(const std::array<bool, 128> & set) {
+    auto append_char = [](std::string & out, int c) {
+        switch (c) {
+            case '\t': out += "\\t"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case 0x0B: out += "\\x0B"; break;
+            case 0x0C: out += "\\x0C"; break;
+            default:
+                if (c >= 0x20 && c < 0x7F && c != '\\' && c != ']' && c != '-' && c != '^') {
+                    out += static_cast<char>(c);
+                } else {
+                    static const char hex[] = "0123456789ABCDEF";
+                    out += "\\x";
+                    out += hex[(c >> 4) & 0x0F];
+                    out += hex[c & 0x0F];
+                }
+        }
+    };
+
+    std::string out = "[";
+    for (int c = 0; c < 128; ) {
+        if (!set[c]) {
+            c++;
+            continue;
+        }
+        int start = c;
+        while (c + 1 < 128 && set[c + 1]) {
+            c++;
+        }
+        append_char(out, start);
+        if (c > start) {
+            out += '-';
+            append_char(out, c);
+        }
+        c++;
+    }
+    out += "]";
+    return out;
+}
+
 class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
@@ -523,27 +614,84 @@ private:
                 } else if (c == '^' || c == '$') {
                     throw unsupported_pattern("anchor inside the pattern");
                 } else if (c == '[') {
-                    std::string square_brackets = std::string(1, c);
                     i++;
+                    bool negated = i < length && sub_pattern[i] == '^';
+                    if (negated) {
+                        i++;
+                    }
+                    std::string positive;
+                    std::vector<char> negated_shorthands;
+                    bool has_shorthand = false;
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\') {
-                            auto escape_length = gbnf_escape_length(sub_pattern, i);
-                            if (escape_length == 0) {
-                                throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
+                            if (i + 1 >= length) {
+                                throw invalid_pattern("trailing backslash");
                             }
-                            square_brackets += sub_pattern.substr(i, escape_length);
-                            i += escape_length;
+                            char next = sub_pattern[i + 1];
+                            if (is_pattern_shorthand(next)) {
+                                has_shorthand = true;
+                                if (is_negated_pattern_shorthand(next)) {
+                                    negated_shorthands.push_back(next);
+                                } else {
+                                    positive += pattern_shorthand_class(next);
+                                }
+                                i += 2;
+                            } else {
+                                auto escape_length = gbnf_escape_length(sub_pattern, i);
+                                if (escape_length == 0) {
+                                    throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
+                                }
+                                positive += sub_pattern.substr(i, escape_length);
+                                i += escape_length;
+                            }
                         } else {
-                            square_brackets += sub_pattern[i];
+                            positive += sub_pattern[i];
                             i++;
                         }
                     }
                     if (i >= length) {
                         throw invalid_pattern("unterminated character class");
                     }
-                    square_brackets += ']';
                     i++;
-                    seq.emplace_back(square_brackets, false);
+
+                    if (!has_shorthand) {
+                        seq.emplace_back(std::string(negated ? "[^" : "[") + positive + "]", false);
+                    } else if (!negated && negated_shorthands.empty()) {
+                        seq.emplace_back("[" + positive + "]", false);
+                    } else if (!negated) {
+                        std::vector<std::string> parts;
+                        if (!positive.empty()) {
+                            parts.push_back("[" + positive + "]");
+                        }
+                        for (char sc : negated_shorthands) {
+                            parts.push_back(std::string("[^") + pattern_shorthand_class(sc) + "]");
+                        }
+                        seq.emplace_back(parts.size() == 1 ? parts[0] : "(" + string_join(parts, " | ") + ")", false);
+                    } else if (negated_shorthands.empty()) {
+                        seq.emplace_back("[^" + positive + "]", false);
+                    } else {
+                        if (!positive.empty()) {
+                            throw unsupported_pattern("negated character class mixes shorthand with other items");
+                        }
+                        std::array<bool, 128> set = pattern_shorthand_set(negated_shorthands[0]);
+                        for (size_t j = 1; j < negated_shorthands.size(); j++) {
+                            auto other = pattern_shorthand_set(negated_shorthands[j]);
+                            for (size_t ch = 0; ch < set.size(); ch++) {
+                                set[ch] = set[ch] && other[ch];
+                            }
+                        }
+                        bool empty = true;
+                        for (bool include : set) {
+                            if (include) {
+                                empty = false;
+                                break;
+                            }
+                        }
+                        if (empty) {
+                            throw unsupported_pattern("character class matches nothing");
+                        }
+                        seq.emplace_back(pattern_ascii_set_to_class(set), false);
+                    }
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
@@ -608,8 +756,15 @@ private:
                     seq.back().second = false;
                 } else {
                     std::string literal;
+                    bool consumed = false;
                     auto is_non_literal = [&](char c) {
                         return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
+                    };
+                    auto flush_literal = [&]() {
+                        if (!literal.empty()) {
+                            seq.emplace_back(literal, true);
+                            literal.clear();
+                        }
                     };
                     while (i < length) {
                         if (sub_pattern[i] == '\\') {
@@ -621,6 +776,16 @@ private:
                                 i++;
                                 literal += sub_pattern[i];
                                 i++;
+                            } else if (is_pattern_shorthand(next)) {
+                                flush_literal();
+                                std::string class_rule = "[";
+                                if (is_negated_pattern_shorthand(next)) {
+                                    class_rule += "^";
+                                }
+                                class_rule += pattern_shorthand_class(next);
+                                class_rule += "]";
+                                seq.emplace_back(class_rule, false);
+                                i += 2;
                             } else {
                                 auto escape_length = gbnf_escape_length(sub_pattern, i);
                                 if (escape_length == 0) {
@@ -629,21 +794,24 @@ private:
                                 literal += sub_pattern.substr(i, escape_length);
                                 i += escape_length;
                             }
+                            consumed = true;
                         } else if (sub_pattern[i] == '"') {
                             literal += "\\\"";
                             i++;
+                            consumed = true;
                         } else if (!is_non_literal(sub_pattern[i]) &&
                                 (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
                             literal += sub_pattern[i];
                             i++;
+                            consumed = true;
                         } else {
                             break;
                         }
                     }
-                    if (literal.empty()) { // nothing was consumed, ex. a stray ']' or '}'
+                    if (!consumed) { // nothing was consumed, ex. a stray ']' or '}'
                         throw unsupported_pattern(std::string("unsupported character: ") + c);
                     }
-                    seq.emplace_back(literal, true);
+                    flush_literal();
                 }
             }
             return join_seq();
