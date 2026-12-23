@@ -1403,6 +1403,27 @@ static void test_json_schema() {
     );
 
     test_schema(
+        "pattern with shorthand escapes",
+        // Schema
+        R"""({
+            "pattern": "^(?:\\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$"
+        })""",
+        // Passing strings
+        {
+            R"""("")""",
+            R"""(" ")""",
+            R"""("abc")""",
+            R"""("A-1.2_x")""",
+        },
+        // Failing strings
+        {
+            R"""("-abc")""",
+            R"""("abc def")""",
+            R"""("abc!")""",
+        }
+    );
+
+    test_schema(
         "",
         // Schema
         R"""(
