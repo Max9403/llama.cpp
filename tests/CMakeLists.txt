@@ -312,6 +312,12 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+llama_test_cmd(python3
+    NAME test-moe-cache-tune
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_moe_cache_tune.py -v
+)
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -387,8 +393,11 @@ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
+# MoE cache profile format
+llama_build_and_test(test-moe-profile.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-profile.cpp)
+
 # MoE cache internal ops and compute buffer borrowing
-llama_build_and_test(test-moe-cache-ops.cpp)
+llama_build_and_test(test-moe-cache-ops.cpp ${PROJECT_SOURCE_DIR}/src/llama-moe-profile.cpp)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

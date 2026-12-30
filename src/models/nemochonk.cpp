@@ -24,6 +24,7 @@ void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.ssm_householder_count = 3;
     hparams.relu_clamp            = 16.0f;
+    hparams.llm_ffn_op            = LLM_FFN_RELU_SQR;
 
     std::string bias;
     ml.get_key(LLM_KV_ROUTER_BIAS_SPACE, bias);
@@ -86,7 +87,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
-    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, params.lazy_mode == LLAMA_LAZY_MODE_ON ? TENSOR_READ_LAZY : 0);
     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
     if (nf.trunk && !ml.load_mtp) {
@@ -255,6 +256,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        // The shortcut reads the same pre-mixer streams as cur, not the attention result.
+        const int mixer_start = moe_cache && shortcut ? ggml_graph_n_nodes(gf) : -1;
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -264,7 +267,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                cur = build_moe(cur, shortcut, il, mixer_start);
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
@@ -316,8 +319,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, int mixer_start) {
     const auto & l = model.layers[il];
+    auto * shared = build_ffn(x,
+            l.ffn_up_shexp,   nullptr,
+            nullptr,          nullptr,
+            l.ffn_down_shexp, nullptr,
+            nullptr,
+            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
@@ -327,17 +336,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             l.ffn_down_exps,
             l.ffn_exp_probs_b,
             hparams.n_expert, hparams.n_expert_used(il),
-            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+            hparams.llm_ffn_op, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, 1e-5f,
+            { mixer_start, mixer_start >= 0 ? shared : nullptr });
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 

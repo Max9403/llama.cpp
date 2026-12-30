@@ -540,6 +540,144 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
 
+// The standalone head describes the same trunk. Only the per-layer arrays grow by one entry.
+static bool mtp_metadata_matches(const gguf_context * main, int64_t i, const gguf_context * head, int64_t j, uint32_t layers) {
+    gguf_type type = gguf_get_kv_type(main, i);
+    if (j < 0 || type != gguf_get_kv_type(head, j)) {
+        return false;
+    }
+
+    const bool array = type == GGUF_TYPE_ARRAY;
+    if (array) {
+        type = gguf_get_arr_type(main, i);
+        if (type != gguf_get_arr_type(head, j)) {
+            return false;
+        }
+    }
+    const size_t n = array ? gguf_get_arr_n(main, i) : 1;
+    if (layers && (!array || n != layers || (type != GGUF_TYPE_UINT32 && type != GGUF_TYPE_INT32))) {
+        return false;
+    }
+    if (array && gguf_get_arr_n(head, j) != n + (layers != 0)) {
+        return false;
+    }
+    if (type == GGUF_TYPE_STRING) {
+        if (!array) {
+            return strcmp(gguf_get_val_str(main, i), gguf_get_val_str(head, j)) == 0;
+        }
+        for (size_t k = 0; k < n; ++k) {
+            if (strcmp(gguf_get_arr_str(main, i, k), gguf_get_arr_str(head, j, k)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    size_t width;
+    switch (type) {
+        case GGUF_TYPE_BOOL:    case GGUF_TYPE_UINT8:  case GGUF_TYPE_INT8:  width = 1; break;
+        case GGUF_TYPE_UINT16:  case GGUF_TYPE_INT16:                         width = 2; break;
+        case GGUF_TYPE_FLOAT32: case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: width = 4; break;
+        case GGUF_TYPE_FLOAT64: case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: width = 8; break;
+        default: return false;
+    }
+    const auto data = array ? gguf_get_arr_data : gguf_get_val_data;
+    return n == 0 || (n <= SIZE_MAX/width && memcmp(data(main, i), data(head, j), n*width) == 0);
+}
+
+static void attach_nemochonk_mtp(llama_model_loader & ml, const gguf_context * head) {
+    auto * main = ml.metadata;
+    const auto & kv = ml.llm_kv;
+    const std::string blocks = kv(LLM_KV_BLOCK_COUNT);
+    const std::string nextn = kv(LLM_KV_NEXTN_PREDICT_LAYERS);
+    uint32_t n = 0, total = 0, draft = 0;
+    std::string arch;
+    if (!GGUFMeta::GKV<std::string>::set(head, kv(LLM_KV_GENERAL_ARCHITECTURE), arch) || arch != ml.arch_name ||
+        !GGUFMeta::GKV<uint32_t>::set(main, blocks, n) || n == 0 || n >= LLAMA_MAX_LAYERS ||
+        !GGUFMeta::GKV<uint32_t>::set(head, blocks, total) || total != n + 1 ||
+        !GGUFMeta::GKV<uint32_t>::set(head, nextn, draft) || draft != 1 || gguf_find_key(main, nextn.c_str()) >= 0) {
+        throw std::runtime_error("MTP shard does not extend the target by one block");
+    }
+
+    const auto tn = LLM_TN(ml.get_arch());
+    const std::string prefix = "blk." + std::to_string(n) + ".";
+    if (gguf_find_tensor(head, tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", n).str().c_str()) < 0) {
+        throw std::runtime_error("missing MTP projection in extra shard");
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(head); ++i) {
+        const char * name = gguf_get_tensor_name(head, i);
+        if (strncmp(name, prefix.c_str(), prefix.size()) != 0 && strcmp(name, "token_embd.weight") && strcmp(name, "output.weight")) {
+            throw std::runtime_error(format("unexpected tensor '%s' in MTP shard", name));
+        }
+    }
+    for (const char * name : {"token_embd.weight", "output.weight"}) {
+        if (!ml.get_weight(name) || gguf_find_tensor(head, name) < 0) {
+            throw std::runtime_error(format("missing shared MTP tensor '%s'", name));
+        }
+    }
+
+    const std::string model_prefix = arch + ".";
+    const std::array<std::string, 3> per_layer = {
+        kv(LLM_KV_FEED_FORWARD_LENGTH), kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH), kv(LLM_KV_ATTENTION_HEAD_COUNT_KV),
+    };
+    // Keep the main file's provenance, quantization metadata and chat template.
+    auto relevant = [&](const std::string & key) {
+        return key.compare(0, model_prefix.size(), model_prefix) == 0 || key.compare(0, 15, "tokenizer.ggml.") == 0;
+    };
+    for (int64_t i = 0; i < gguf_get_n_kv(main); ++i) {
+        const std::string key = gguf_get_key(main, i);
+        if (key == blocks || !relevant(key)) {
+            continue;
+        }
+        const bool extend = std::find(per_layer.begin(), per_layer.end(), key) != per_layer.end();
+        if (!mtp_metadata_matches(main, i, head, gguf_find_key(head, key.c_str()), extend ? n : 0)) {
+            throw std::runtime_error(format("MTP shard does not match target metadata: %s", key.c_str()));
+        }
+    }
+    for (int64_t j = 0; j < gguf_get_n_kv(head); ++j) {
+        const std::string key = gguf_get_key(head, j);
+        if (key != nextn && relevant(key) && gguf_find_key(main, key.c_str()) < 0) {
+            throw std::runtime_error(format("unexpected key '%s' in MTP shard", key.c_str()));
+        }
+    }
+
+    for (const auto & key : per_layer) {
+        const int64_t j = gguf_find_key(head, key.c_str());
+        if (j < 0) {
+            throw std::runtime_error(format("missing MTP layer data: %s", key.c_str()));
+        }
+        gguf_set_arr_data(main, key.c_str(), gguf_get_arr_type(head, j), gguf_get_arr_data(head, j), total);
+    }
+    gguf_set_val_u32(main, blocks.c_str(), total);
+    gguf_set_val_u32(main, nextn.c_str(), draft);
+}
+
+static bool same_mtp_weight(const llama_files & files, const llama_model_loader::llama_tensor_weight & a,
+        const llama_model_loader::llama_tensor_weight & b, bool no_alloc) {
+    if (a.tensor->type != b.tensor->type || !ggml_are_same_shape(a.tensor, b.tensor)) {
+        return false;
+    }
+    if (no_alloc) {
+        return true; // memory fitting reads metadata only
+    }
+
+    size_t left = ggml_nbytes(a.tensor);
+    const size_t chunk = std::min(left, 4*MiB);
+    std::unique_ptr<uint8_t[]> buf(new uint8_t[2*chunk]);
+    files[a.idx]->seek(a.offs, SEEK_SET);
+    files[b.idx]->seek(b.offs, SEEK_SET);
+    while (left) {
+        const size_t size = std::min(left, chunk);
+        files[a.idx]->read_raw(buf.get(), size);
+        files[b.idx]->read_raw(buf.get() + chunk, size);
+        if (memcmp(buf.get(), buf.get() + chunk, size) != 0) {
+            return false;
+        }
+        left -= size;
+    }
+    return true;
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -689,6 +827,7 @@ llama_model_loader::llama_model_loader(
             }
 
             bool allow_override_tensor = false;
+            bool mtp_shard = false;
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                 if (kid < 0) {
@@ -713,6 +852,11 @@ llama_model_loader::llama_model_loader(
                 const bool numbered = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()) >= 0 ||
                     gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) >= 0;
+                if (load_mtp && !numbered && get_arch() == LLM_ARCH_NEMOCHONK &&
+                        gguf_find_key(ctx_gguf.get(), llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str()) >= 0) {
+                    attach_nemochonk_mtp(*this, ctx_gguf.get());
+                    mtp_shard = true;
+                }
                 LLAMA_LOG_INFO("%s: appended extra GGUF shard %s%s\n", __func__, fname_split,
                     numbered ? " (declared split numbering ignored)" : "");
             }
@@ -729,6 +873,15 @@ llama_model_loader::llama_model_loader(
                 const std::string tensor_name = cur->name;
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
+                    if (mtp_shard && it->second.idx < n_backbone_files &&
+                            (tensor_name == "token_embd.weight" || tensor_name == "output.weight")) {
+                        const llama_tensor_weight other(files.back().get(), file_idx, ctx_gguf.get(), cur);
+                        if (!same_mtp_weight(files, it->second, other, no_alloc)) {
+                            throw std::runtime_error(format("MTP tensor '%s' differs from the target; use a separate draft model", cur->name));
+                        }
+                        LLAMA_LOG_INFO("%s: sharing %s with the MTP head\n", __func__, cur->name);
+                        continue;
+                    }
                     // only override tensors of the model, not of another extra shard
                     if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));

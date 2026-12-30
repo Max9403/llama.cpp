@@ -1139,6 +1139,12 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// Independent work between a common input and the router. The router must not read any node in this range.
+struct llm_graph_moe_parallel {
+    int           start;
+    ggml_tensor * output;
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1331,7 +1337,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+  llm_graph_moe_parallel   parallel = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1356,7 +1363,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+  llm_graph_moe_parallel   parallel = {}) const;
 
     //
     // inputs

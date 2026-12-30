@@ -935,6 +935,29 @@ static void test_keep_tail(testing & t) {
         t.assert_equal(5u, ba.get_n_used());
     });
 
+    t.test("rollback_tail_fills_ubatch", [&](testing & t) {
+        batch_builder bb;
+        make_batch(bb, {9, 8});
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        auto ub = ba.split_equal(8, true, 8);
+        t.assert_equal("only the prefix fits before the rollback tail", 1u, ub.n_tokens);
+        t.assert_equal(0, ub.pos[0]);
+        for (int s = 0; s < 2; ++s) {
+            ub = ba.split_equal(8, true, 8);
+            t.assert_equal(8u, ub.n_tokens);
+            t.assert_equal(1u, ub.n_seqs);
+            t.assert_equal(s, ub.seq_id[0][0]);
+            for (int i = 0; i < 8; ++i) {
+                t.assert_equal(i + 1 - s, ub.pos[i]);
+            }
+            t.assert_equal(1, (int) ub.output[7]);
+        }
+        t.assert_equal(17u, ba.get_n_used());
+        t.assert_equal(0u, ba.split_equal(8, true, 8).n_tokens);
+    });
+
     t.test("keeps_full_ubatch_with_sufficient_remainder", [&](testing & t) {
         batch_builder bb;
         make_batch(bb, {6});
