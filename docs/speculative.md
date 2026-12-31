@@ -303,6 +303,12 @@ Use `--backend-sampling` to run supported target-model samplers on the model bac
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
 
+### Graph reuse
+
+When the draft length changes, llama.cpp can reuse the computation graph for that batch shape instead of rebuilding it. This is enabled by default and uses extra host memory.
+
+Set `LLAMA_GRAPH_ARENAS_DISABLE=1` before starting `llama-server` or `llama-cli` to keep only the last graph allocated. Use this to compare performance or reduce host memory use.
+
 ### Synthetic Acceptance
 
 `llama-server` and `llama-cli` can replace normal speculative verification with synthetic decisions for benchmarking. The generated output is not valid model output because accepted draft tokens do not have to match the target model.
