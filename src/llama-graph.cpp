@@ -2492,7 +2492,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+llm_graph_moe_parallel parallel) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2512,7 +2513,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        parallel
     );
 }
 
@@ -2539,7 +2541,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+llm_graph_moe_parallel parallel) const {
+    const int route_start = parallel.output ? ggml_graph_n_nodes(gf) : 0;
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2886,6 +2890,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
+
+    if (parallel.output && cache.host_ids) {
+        // Start the host call and the cache hits first. Run the independent branch before the cache misses and the host join.
+        GGML_ASSERT(0 <= parallel.start && parallel.start <= route_start);
+        auto ** nodes = ggml_graph_nodes(gf);
+        std::rotate(nodes + parallel.start, nodes + route_start, nodes + ggml_graph_n_nodes(gf));
+        ggml_build_forward_expand(gf, parallel.output);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

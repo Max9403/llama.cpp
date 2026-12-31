@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "arch/x86/sparse-mxfp4.h"
 
 #include <cctype>
 #include <string>
@@ -430,6 +431,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+#ifdef GGML_CPU_SPARSE_MXFP4
+    if (src0 && src0->type == GGML_TYPE_MXFP4 && ggml_is_mxfp4_32x4(src0) && (op->op != GGML_OP_MUL_MAT_ID || src0->view_src)) {
+        return false;
+    }
+#endif
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -589,6 +596,14 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+#ifdef GGML_CPU_SPARSE_MXFP4
+    if (buft->device == dev) {
+        const auto * layout = ggml_cpu_mxfp4_32x4();
+        if (layout && layout->buft == buft) {
+            return true;
+        }
+    }
+#endif
     return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft);
     GGML_UNUSED(dev);
 }
@@ -766,6 +781,11 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
         ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_cpu_device_get_extra_buffers_type;
         return (void *)fct;
     }
+#ifdef GGML_CPU_SPARSE_MXFP4
+    if (strcmp(name, "ggml_backend_cpu_mxfp4_32x4") == 0) {
+        return (void *) ggml_cpu_mxfp4_32x4;
+    }
+#endif
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cpu_get_features;
     }

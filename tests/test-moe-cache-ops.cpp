@@ -6,9 +6,12 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-mxfp4.h"
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-moe-cache-policy.h"
+#include "../src/llama-moe-profile.h"
 
 #include <algorithm>
 #include <array>
@@ -17,8 +20,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -122,18 +127,23 @@ struct cache_ref {
     // share: with a share of share_q/65536 of the misses left to the host and n_zero slots for them
     std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens, bool share = false, uint32_t share_q = 0, int n_zero = 0) {
         const int n_ids = (int) ids.size();
+        const int n_used = n_ids/n_tokens;
         int32_t * map_l = map.data() + il*n_expert;
 
         GGML_ASSERT(log()[0] == 0 && log()[1] == 0); // the book op of the last assign ran
 
         std::vector<int32_t> res((share ? 5 : 4)*n_ids, -1);
         std::vector<int32_t> first(n_expert, -1); // index in ids of the first use of each expert
+        std::vector<bool> repeated(n_expert, false);
         std::vector<int32_t> misses;
 
         int32_t n_hit = 0;
         for (int i = 0; i < n_ids; i++) {
             const int32_t e = ids[i];
             if (first[e] >= 0) {
+                if (i/n_used != first[e]/n_used) {
+                    repeated[e] = true;
+                }
                 continue;
             }
             first[e] = i;
@@ -149,42 +159,53 @@ struct cache_ref {
 
         // once all the slots are in use, the share of the misses with the lowest CRF is left to the host, the rest of a miss is carried over
         std::vector<int32_t> zero(n_expert, -1); // the slot after the cached ones of each expert of the host
+        const int n_misses = (int) misses.size();
+        int cost = 0;
+        if (carry.size() == (size_t) n_layer + 2 && n_zero >= n_used &&
+                share_q > 0 && share_q < 65536 && *n_filled() == n_slots) {
+            share_q = carry[n_layer];
+            cost = carry[n_layer + 1];
+        }
+        auto priority = [&](int32_t e) {
+            return crf[il*n_expert + e] + (cost && repeated[e] ? 1.0f : 0.0f);
+        };
+        auto try_zero = [&](int32_t e) {
+            // Check every other route of each token using this expert.
+            std::array<bool, 64> used = {};
+            for (int k = 0; k < n_ids; ++k) {
+                if (ids[k] != e) {
+                    continue;
+                }
+                for (int j = k/n_used*n_used; j < (k/n_used + 1)*n_used; ++j) {
+                    if (zero[ids[j]] >= 0) {
+                        used[zero[ids[j]] - n_slots] = true;
+                    }
+                }
+            }
+            const auto free = std::find(used.begin(), used.begin() + n_zero, false);
+            if (free == used.begin() + n_zero) {
+                return false;
+            }
+            zero[e] = n_slots + (int) (free - used.begin());
+            return true;
+        };
         if (share) {
             const uint64_t acc = (uint64_t) misses.size()*(*n_filled() == n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             size_t n_keep = std::min<uint64_t>(acc >> 16, misses.size());
             if (n_keep > 0) {
                 std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
-                    const float crf_a = crf[il*n_expert + a];
-                    const float crf_b = crf[il*n_expert + b];
+                    const float crf_a = priority(a);
+                    const float crf_b = priority(b);
                     return crf_a != crf_b ? crf_a < crf_b : a < b;
                 });
                 // each gets a slot that no other expert of its tokens has, a miss that gets none is copied
-                const int n_used = n_ids/n_tokens;
-                std::vector<uint64_t> token_zero(n_tokens, 0);
                 for (size_t i = 0; i < n_keep; ) {
-                    const int32_t e = misses[i];
-                    uint64_t used = 0;
-                    for (int k = 0; k < n_ids; k++) {
-                        if (ids[k] == e) {
-                            used |= token_zero[k/n_used];
-                        }
-                    }
-                    int z = 0;
-                    while (z < 64 && (used >> z & 1)) {
-                        z++;
-                    }
-                    if (z >= n_zero) {
+                    if (try_zero(misses[i])) {
+                        i++;
+                    } else {
                         std::swap(misses[i], misses[--n_keep]);
-                        continue;
                     }
-                    for (int k = 0; k < n_ids; k++) {
-                        if (ids[k] == e) {
-                            token_zero[k/n_used] |= 1ull << z;
-                        }
-                    }
-                    zero[e] = n_slots + z;
-                    i++;
                 }
                 misses.erase(misses.begin(), misses.begin() + n_keep);
             }
@@ -219,6 +240,15 @@ struct cache_ref {
                 }
             }
             GGML_ASSERT(v >= 0);
+            if (cost) {
+                const int old = key_of()[v];
+                const int64_t age = clock[old / n_expert] - last_use[old];
+                const float heat = crf[old]*(age < n_decay ? decay[age] : 0.0f);
+                if (priority(e)*n_misses < heat*(0.5f*cost*n_used) && try_zero(e)) {
+                    carry[il] = 0;
+                    continue;
+                }
+            }
 
             if (key_of()[v] >= 0) {
                 map[key_of()[v]] = -1;
@@ -356,6 +386,124 @@ static std::vector<uint8_t> random_rows(ggml_type type, int64_t n_per_row, int64
     return res;
 }
 
+static test_result test_sparse_mxfp4(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int k, int m) {
+    const auto cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    const auto * layout = cpu ? ggml_mxfp4_32x4_get(cpu) : nullptr;
+    const auto upload = ggml_mxfp4_upload(dev);
+    if (!layout || (dev != cpu && !upload)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    auto weights = make_context(2);
+    auto * w = ggml_new_tensor_3d(weights.get(), GGML_TYPE_MXFP4, k, m, 3);
+    const auto host = dev == cpu ? ggml_backend_cpu_buffer_type() : ggml_backend_dev_host_buffer_type(dev);
+    if (!host) {
+        return TEST_NOT_SUPPORTED;
+    }
+    ggml_backend_buffer_ptr owner(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), host));
+    GGML_ASSERT(owner);
+    const size_t stride = w->nb[2];
+    std::vector<uint8_t> bytes(ggml_nbytes(w));
+    std::minstd_rand rng(13);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = i % 17 ? uint8_t(rng()) : uint8_t(116 + rng() % 12);
+    }
+    set_tensor(w, bytes);
+    void * original = w->data;
+    ggml_backend_buffer_ptr packed(layout->pack(w));
+    if (!packed || w->data != original || !ggml_is_mxfp4_32x4(w) || layout->pack(w)) {
+        err = "wrong storage or repeated packing";
+        return TEST_FAIL;
+    }
+
+    // A partial write across two experts must not overwrite the other nibbles in either tile.
+    const uint8_t patch[] = { 0x16, 0x25, 0x77, 0x34, 0x89 };
+    ggml_backend_tensor_set(w, patch, stride - 2, sizeof(patch));
+    memcpy(bytes.data() + stride - 2, patch, sizeof(patch));
+    uint8_t part[7];
+    ggml_backend_tensor_get(w, part, stride - 3, sizeof(part));
+    if (memcmp(part, bytes.data() + stride - 3, sizeof(part)) != 0 || !check(err, "canonical readback", w, bytes)) {
+        return TEST_FAIL;
+    }
+    if (dev == cpu) {
+        for (int n : { 1, 2, 3 }) {
+            auto ctx = make_context(12);
+            auto * plain = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_MXFP4, k, m, 3);
+            auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 3, n);
+            auto * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, 3, n);
+            ggml_set_compute_type(ctx.get(), n == 2 ? GGML_TYPE_BF16 : GGML_TYPE_F32);
+            auto * ref = ggml_mul_mat_id(ctx.get(), plain, x, ids);
+            auto * out = ggml_mul_mat_id(ctx.get(), w, x, ids);
+            auto * gf = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, ref);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            GGML_ASSERT(buf);
+            set_tensor(plain, bytes);
+            std::vector<int32_t> routes = { 2, -1, 2, 0, 1, -1, 2, 0, 2 };
+            routes.resize(3*n);
+            set_tensor(ids, routes);
+            std::vector<float> act(k*3*n, 0.0f);
+            act[k - 1] = -1.0f;
+            for (int i = 2*k; i < 3*k; i += 13) {
+                act[i] = float(int(rng() % 63) - 31)/16;
+            }
+            if (n >= 2) {
+                std::fill(act.begin() + 4*k, act.begin() + 5*k, 0.75f);
+            }
+            if (n == 3) {
+                for (int i = 6*k; i < 9*k; i += 7) {
+                    act[i] = float(int(rng() % 63) - 31)/16;
+                }
+            }
+            set_tensor(x, act);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            std::vector<uint8_t> expected(ggml_nbytes(ref));
+            ggml_backend_tensor_get(ref, expected.data(), 0, expected.size());
+            if (!check(err, "repeated, inactive, sparse and dense expert rows", out, expected)) {
+                return TEST_FAIL;
+            }
+        }
+    } else {
+        auto ctx = make_context(8);
+        auto * dst = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_MXFP4, k, m, 3);
+        auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 3, 2);
+        auto * fill = ggml_custom_inplace(ctx.get(), ids, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        set_host(fill, w->data);
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+        fill->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 1;
+        auto * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, fill);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        GGML_ASSERT(buf && supported(backend, gf));
+        std::vector<uint8_t> expected(bytes.size(), 0x51);
+        set_tensor(dst, expected);
+        upload(backend, w, stride, dst, 0, 2*stride);
+        ggml_backend_synchronize(backend);
+        memcpy(expected.data(), bytes.data() + stride, 2*stride);
+        if (!check(err, "warmup at a different slot", dst, expected)) {
+            return TEST_FAIL;
+        }
+        upload(backend, w, 0, dst, 0, 2*stride + 512);
+        ggml_backend_synchronize(backend);
+        memcpy(expected.data(), bytes.data(), 2*stride);
+        memset(expected.data() + 2*stride, 0, 512);
+        if (!check(err, "prefill and MMQ padding", dst, expected)) {
+            return TEST_FAIL;
+        }
+        set_tensor(ids, std::vector<int32_t>{ 2, 0, 1, 1, 2, -1 });
+        memcpy(expected.data() + 2*stride, bytes.data() + stride, stride);
+        memcpy(expected.data(), bytes.data() + 2*stride, stride);
+        for (int i = 0; i < 3; ++i) {
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            if (!check(err, "promoted and retained slots", dst, expected)) {
+                return TEST_FAIL;
+            }
+        }
+    }
+    return TEST_OK;
+}
+
 // ggml_internal_cache_fill: rows copied from host memory, then all the rows read by their rows in the result
 // ne: of the destination, dim: dimension of its rows, n_src: rows in host memory
 static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill) {
@@ -451,7 +599,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
+        uint32_t share_q, int n_zero, bool adaptive) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -491,7 +639,10 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         c.crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
         c.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
         c.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
-        c.carry    = share ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_layer) : nullptr;
+        if (adaptive) {
+            c.ref.carry.resize(n_layer + 2);
+        }
+        c.carry    = share ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.ref.carry.size()) : nullptr;
         c.lru_last = c.lru;
         for (int b = 0; b < n_banks; b++) {
             c.banks.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_per_row, n_slots + n_zero));
@@ -614,6 +765,15 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     bool ok = true;
     int n_left = 0; // misses left to the host
     for (int run = 0; run < n_runs && ok; run++) {
+        if (adaptive) {
+            // Change the quota and threshold without rebuilding the graph or resetting the layer remainders.
+            for (auto & c : caches) {
+                auto * tail = c.ref.carry.data() + n_layer;
+                tail[0] = run == 0 ? (int32_t) share_q : run == 1 ? 16384 : 62259;
+                tail[1] = 1 << run;
+                ggml_backend_tensor_set(c.carry, tail, n_layer*sizeof(int32_t), 2*sizeof(int32_t));
+            }
+        }
         // distinct experts per token, the low experts are selected more often
         std::vector<std::vector<int32_t>> ids(n_rounds);
         for (int r = 0; r < n_rounds; r++) {
@@ -626,6 +786,14 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
                     }
                 }
                 ids[r].insert(ids[r].end(), token.begin(), token.end());
+            }
+            if (adaptive && n_tokens == 1 && n_used > 1 && r % 3 == 0) {
+                ids[r].back() = ids[r].front();
+            }
+            if (adaptive && n_tokens == 3 && n_used == 2) {
+                // Every pair co-occurs. Two zero slots cannot serve all three experts.
+                const int32_t a = 3*(r % (n_expert/3));
+                ids[r] = { a, a + 1, a + 1, a + 2, a + 2, a };
             }
             set_tensor(rounds[r].ids, ids[r]);
         }
@@ -744,8 +912,9 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     ggml_context_ptr ctx_ptr = make_context(128);
     ggml_context *   ctx     = ctx_ptr.get();
 
-    const size_t off_res = 64 + pad64(n_rows*sizeof(int32_t)) + pad64(n_a*sizeof(int32_t)) + pad64(n_b*sizeof(float));
-    const size_t size    = off_res + pad64((size_t) n_per_row*n_rows*sizeof(float));
+    const size_t off_res   = 64 + pad64(n_rows*sizeof(int32_t)) + pad64(n_a*sizeof(int32_t)) + pad64(n_b*sizeof(float));
+    const size_t res_bytes = pad64((size_t) n_per_row*n_rows*sizeof(float));
+    const size_t size      = off_res + 2*res_bytes;
 
     struct round {
         ggml_tensor * cond;
@@ -777,6 +946,14 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
 
         ggml_tensor * add_args[] = { rd.call, rd.cond };
         rd.add = ggml_custom_inplace(ctx, ggml_scale(ctx, rd.x, 1.0f), add_args, use_rows ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_host_add"));
+
+        // The first two calls reuse the arguments before either result is read.
+        if (r == 0) {
+            continue;
+        }
+        if (r == 1) {
+            ggml_build_forward_expand(gf, rounds[0].add);
+        }
         ggml_build_forward_expand(gf, rd.add);
     }
 
@@ -791,7 +968,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     // false if the device cannot read and write the memory
     for (int r = 0; r < n_rounds; r++) {
         calls[r].host    = host_data;
-        calls[r].off_res = off_res;
+        calls[r].off_res = off_res + (r == 0 ? res_bytes : 0);
         calls[r].n_rows  = n_rows;
         calls[r].n_a     = n_a;
         calls[r].n_b     = n_b;
@@ -799,7 +976,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
         set_address(rounds[r].call, 0, host_data);
         set_address(rounds[r].call, 1, (const void *) host_fn);
         set_address(rounds[r].call, 2, &calls[r]);
-        set_address(rounds[r].add,  0, host_data + off_res);
+        set_address(rounds[r].add,  0, host_data + calls[r].off_res);
     }
     if (!supported(backend, gf)) {
         return TEST_NOT_SUPPORTED;
@@ -874,6 +1051,116 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     }
 
     return ok ? TEST_OK : TEST_FAIL;
+}
+
+static test_result test_balance(ggml_backend_t, ggml_backend_dev_t, std::string & err) {
+    llama_moe_cache_policy policy;
+    constexpr int quota = 62259;
+    auto steps = [&](int n, int us, int width = 1) {
+        for (int i = 0; i < n; ++i) {
+            policy.observe(us, width, {});
+        }
+        return policy.params(quota)[0];
+    };
+    if (steps(32, 1000) <= quota || !policy.observe(0, 0, {}) || policy.params(quota)[0] != quota) {
+        err = "split batch did not cancel the trial";
+        return TEST_FAIL;
+    }
+    // Both trial windows win, despite one slow sample. Then the CPU slows down and the original split wins.
+    steps(32, 1000);
+    steps(1, 20000);
+    steps(31, 900);
+    if (steps(16, 1000) <= quota || policy.params(65535)[0] >= 65536) {
+        err = "did not retain a faster CPU split or disabled uploads";
+        return TEST_FAIL;
+    }
+    steps(80, 1200);
+    steps(32, 900);
+    if (steps(16, 1200) != quota || steps(80, 1000) >= quota || policy.params(1)[0] <= 0) {
+        err = "did not reverse direction or disabled the CPU";
+        return TEST_FAIL;
+    }
+    steps(16, 850);
+    steps(16, 800);
+    if (steps(16, 750) != quota) {
+        err = "steady improvement was attributed to the trial";
+        return TEST_FAIL;
+    }
+    if (steps(32, 2000, 3) <= quota || steps(1, 1000) != quota || steps(31, 2000, 3) != quota) {
+        err = "timing trial mixed different batch widths";
+        return TEST_FAIL;
+    }
+    steps(1, 2000, 3);
+    steps(32, 1800, 3);
+    if (steps(16, 2000, 3) <= quota) {
+        err = "did not retain a faster split for three-token batches";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
+static test_result test_admission_cost(ggml_backend_t, ggml_backend_dev_t, std::string & err) {
+    llama_moe_cache_policy policy;
+    llama_moe_cache_sample totals;
+    constexpr int quota = 62259;
+    auto steps = [&](int n, int us, int other, int upload) {
+        for (int i = 0; i < n; ++i) {
+            totals.wall_us += us;
+            totals.outside_us += other*us;
+            totals.cpu_us += 400;
+            totals.upload_us += upload;
+            policy.observe(us, 3, policy.needs_sample(3) ? totals : llama_moe_cache_sample{});
+        }
+        return policy.params(quota);
+    };
+    const auto slow = steps(32, 1000, 4, 800);
+    if (slow[0] <= quota || slow[1] != 8) {
+        err = "slow link did not increase the promotion cost";
+        return TEST_FAIL;
+    }
+    if (steps(16, 800, 5, 800) != std::array<int32_t, 2>{ quota, 2 } || policy.rejected() != 1) {
+        err = "external load did not cancel the active probe";
+        return TEST_FAIL;
+    }
+    const auto fast = steps(32, 1000, 0, 100);
+    steps(32, 900, 0, 100);
+    if (fast[0] <= quota || fast[1] != 1 || steps(16, 1000, 0, 100) != fast) {
+        err = "clean measurements did not retain the cheaper upload cost";
+        return TEST_FAIL;
+    }
+    steps(80, 1000, 0, 400);
+    steps(12, 700, 0, 400);
+    if (steps(4, 2000, 0, 400) != fast || policy.rejected() != 2) {
+        err = "a noisy window changed the last good split";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
+static test_result test_prefetch_history(ggml_backend_t, ggml_backend_dev_t, std::string & err) {
+    llama_moe_cache_prefetch history(5);
+    const int32_t ids[] = { -1, 3, 3 };
+    const int32_t reordered[] = { 0, -1, 3 };
+    history.observe(0, nullptr, 0);
+    history.observe(3, ids, 3);
+    if (history.observe(0, nullptr, 0).expert != -1) {
+        err = "repeated routes within one call trained a prediction";
+        return TEST_FAIL;
+    }
+    history.observe(3, reordered, 3);
+    const auto hint = history.observe(0, nullptr, 0);
+    if (hint.layer != 3 || hint.expert != 3) {
+        err = "missed a recurring host expert across nonadjacent layers";
+        return TEST_FAIL;
+    }
+    history.observe(3, ids, 3);
+    history.observe(0, nullptr, 0);
+    history.observe(3, ids, 0);
+    if (history.observe(0, nullptr, 0).expert != -1 || history.predictions != 2 || history.hits != 1) {
+        err = "an empty host call reused stale expert IDs";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
 }
 
 static void set_borrow_tensor(ggml_tensor * t, void *) {
@@ -1183,6 +1470,179 @@ static test_result test_host_large(ggml_backend_dev_t dev, std::string & err) {
     return decode(32, 4) && decode(64, 4) ? TEST_OK : TEST_FAIL;
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static test_result test_profile(ggml_backend_t, ggml_backend_dev_t dev, std::string & err) try {
+    gguf_context_ptr meta = borrow_model_meta();
+    gguf_set_val_str(meta.get(), "general.name", "profile-test");
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.load_mtp              = true;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model) {
+        throw std::runtime_error("failed to create profile test model");
+    }
+
+    struct profile_file {
+        std::string path = (std::filesystem::temp_directory_path() / ("llama-cache-" + std::to_string(std::random_device{}()) + ".bin")).string();
+        ~profile_file() { std::remove(path.c_str()); }
+    } file;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 1;
+    cp.moe_cache_size  = 6144*1024;
+    auto init = [&](bool load, bool warmup) {
+        set_env("LLAMA_MOE_CACHE_PROFILE", load ? file.path.c_str() : nullptr);
+        set_env("LLAMA_MOE_CACHE_PROFILE_OUT", file.path.c_str());
+        set_env("LLAMA_MOE_CACHE_WARMUP", warmup ? "1" : "0");
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        set_env("LLAMA_MOE_CACHE_PROFILE", nullptr);
+        set_env("LLAMA_MOE_CACHE_PROFILE_OUT", nullptr);
+        set_env("LLAMA_MOE_CACHE_WARMUP", nullptr);
+        return ctx;
+    };
+
+    std::vector<float> reference;
+    auto run = [&](bool load, bool warmup, int expected_hits, int expected_cpu = -1, int n_tokens = 1) {
+        auto ctx = init(load, warmup);
+        if (!ctx) {
+            throw std::runtime_error("failed to create profile test context");
+        }
+        common_batch batch(ctx.get());
+        for (int i = 0; i < n_tokens; ++i) {
+            batch.add(1, i, 0, true);
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("profile decode failed");
+        }
+        const float * logits = llama_get_logits_ith(ctx.get(), 0);
+        if (!logits) {
+            throw std::runtime_error("missing profile decode logits");
+        }
+        if (reference.empty()) {
+            reference.assign(logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+        } else {
+            double error = 0.0;
+            double norm  = 0.0;
+            for (size_t i = 0; i < reference.size(); ++i) {
+                error += (logits[i] - reference[i])*(logits[i] - reference[i]);
+                norm  += reference[i]*reference[i];
+            }
+            if (!(error/norm <= 1e-4)) {
+                throw std::runtime_error("prefilled experts changed logits");
+            }
+        }
+
+        // Read actual first-token hits, not just the scores that predicted them.
+        ggml_log_callback old_log;
+        void * old_data;
+        llama_log_get(&old_log, &old_data);
+        struct counts { int hits = -1; int cpu = -1; } stats;
+        llama_log_set([](ggml_log_level, const char * text, void * data) {
+            if (const char * report = strstr(text, "hits = ")) {
+                auto * st = static_cast<counts *>(data);
+                sscanf(report, "hits = %d, misses = %*d (%d on the CPU)", &st->hits, &st->cpu);
+            }
+        }, &stats);
+        ctx.reset();
+        llama_log_set(old_log, old_data);
+        if (stats.hits != expected_hits) {
+            throw std::runtime_error("expected " + std::to_string(expected_hits) + " first-token hits, got " + std::to_string(stats.hits));
+        }
+        if (expected_cpu >= 0 && stats.cpu != expected_cpu) {
+            throw std::runtime_error("expected " + std::to_string(expected_cpu) + " CPU experts, got " + std::to_string(stats.cpu));
+        }
+        llama_moe_profile profile;
+        profile.load(file.path);
+        return profile;
+    };
+
+    // Two routed experts per main MoE layer. Dense and MTP layers must not contribute heat.
+    auto cold = run(false, true, 0);
+    if (cold.arch != "deepseek2" || cold.name != "profile-test" || cold.n_layer != 6 || cold.n_expert != 64 ||
+            std::count_if(cold.heat.begin(), cold.heat.end(), [](float x) { return x > 0.0f; }) != 8) {
+        throw std::runtime_error("unexpected model identity or heat from preloading");
+    }
+    // More cold candidates in layer 1 than there are slots. The later layers must still get their hits.
+    std::fill_n(cold.heat.begin() + cold.n_expert, 32, 0.5f);
+    cold.save(file.path);
+    const auto warm = run(true, true, 8);
+    const float decay = std::exp2(-1.0f/128.0f);
+    if (std::abs(warm.heat[64] - 0.5f*decay) > 1e-5f || std::abs(warm.heat[127] - (1.0f + decay)*decay) > 1e-5f) {
+        throw std::runtime_error("reloading lost decay or counted warmup as a use");
+    }
+    auto trunk = cold;
+    --trunk.n_layer;
+    trunk.heat.resize(trunk.n_values());
+    trunk.save(file.path);
+    run(true, true, 8);
+    --trunk.n_layer;
+    trunk.heat.resize(trunk.n_values());
+    trunk.save(file.path);
+    if (init(true, true)) {
+        throw std::runtime_error("accepted a profile missing a main layer");
+    }
+    warm.save(file.path);
+    const auto disabled = run(true, false, 0);
+    if (!(disabled.heat[127] > warm.heat[127])) {
+        throw std::runtime_error("disabling warmup discarded the imported heat");
+    }
+    cp.n_ubatch = 64;
+    run(true, true, 8);
+
+    // Fill the cache with hot experts outside the router's top two. The first misses must run on the CPU.
+    cp.n_ubatch = 1;
+    cp.moe_cache_cpu_share = 0.95f;
+    std::fill(cold.heat.begin(), cold.heat.end(), 0.0f);
+    std::fill_n(cold.heat.begin() + cold.n_expert, 32, 8.0f);
+    set_env("LLAMA_MOE_CACHE_IN_GRAPH", "0");
+    cold.save(file.path);
+    run(true, true, 0, 4);
+    set_env("LLAMA_MOE_CACHE_ADAPTIVE", "admit");
+    cold.save(file.path);
+    run(true, true, 0, 8);
+    // The same two misses in three tokens must still leave the hot experts in place.
+    cp.n_ubatch = 3;
+    cold.save(file.path);
+    run(true, true, 0, 8, 3);
+    set_env("LLAMA_MOE_CACHE_ADAPTIVE", nullptr);
+    set_env("LLAMA_MOE_CACHE_IN_GRAPH", nullptr);
+
+    // With in-graph lookup, check both mixed CPU and uploaded misses and a pass with no uploads.
+    cp.n_ubatch = 1;
+    cold.save(file.path);
+    run(true, true, 0, 4);
+    set_env("LLAMA_MOE_CACHE_ADAPTIVE", "admit");
+    cold.save(file.path);
+    run(true, true, 0, 8);
+    set_env("LLAMA_MOE_CACHE_ADAPTIVE", nullptr);
+
+    cold.name = "different-model";
+    cold.save(file.path);
+    if (init(true, true)) {
+        throw std::runtime_error("accepted a profile from another model");
+    }
+    return TEST_OK;
+} catch (const std::exception & e) {
+    err = e.what();
+    return TEST_FAIL;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1197,14 +1657,14 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, bool adaptive = false) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") + (adaptive ? ", adaptive" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, adaptive);
     } };
 }
 
@@ -1234,6 +1694,9 @@ static test_case borrow_case(size_t host_size = 0) {
 }
 
 int main(void) {
+    set_env("LLAMA_MOE_CACHE_PROFILE", nullptr);
+    set_env("LLAMA_MOE_CACHE_PROFILE_OUT", nullptr);
+    set_env("LLAMA_MOE_CACHE_ADAPTIVE", nullptr);
     ggml_backend_load_all();
     llama_backend_init();
     if (!getenv("LLAMA_TEST_VERBOSE")) {
@@ -1269,8 +1732,19 @@ int main(void) {
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
 
+        cache_case(64, 3, 24, 8, 1, 3, 1, 0.95f, 8, true),
+        cache_case(16, 2,  8, 4, 1, 1, 2, 0.25f, 4, true),
+        cache_case(64, 1, 16, 8, 1, 1, 1, 0.95f, 2, true), // too few zero slots
+        cache_case(64, 1, 24, 8, 2, 1, 1, 0.95f, 8, true), // batch
+        cache_case(16, 1,  6, 2, 3, 1, 1, 0.95f, 2, true),
+        cache_case(64, 2, 32, 10, 3, 2, 1, 0.95f, 10, true),
+        cache_case(128, 1, 64, 8, 8, 1, 1, 0.75f, 8, true),
+        cache_case(160, 1, 128, 64, 2, 1, 1, 0.95f, 64, true),
+        cache_case(64, 1, 24, 8, 1, 1, 1, 1.0f,  8, true), // keep all misses on the host
+
         host_case(64,   8,  true),
         host_case(301,  5,  true),
+        host_case(64,  301, true),
         host_case(2048, 16, true),
         host_case(96,   3,  false),
     };
@@ -1286,7 +1760,18 @@ int main(void) {
         }
 
         auto tests = ops;
+        for (auto [k, m] : { std::pair{ 256, 96 }, std::pair{ 7168, 1536 } }) {
+            tests.push_back({ "sparse MXFP4 " + std::to_string(k) + "x" + std::to_string(m),
+                    [=](ggml_backend_t b, ggml_backend_dev_t d, std::string & err) {
+                        return test_sparse_mxfp4(b, d, err, k, m);
+                    } });
+        }
         const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            tests.push_back({ "adaptive CPU/GPU balance", test_balance });
+            tests.push_back({ "adaptive bandwidth and contention", test_admission_cost });
+            tests.push_back({ "next-layer expert prediction", test_prefetch_history });
+        }
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());
@@ -1294,6 +1779,7 @@ int main(void) {
             tests.push_back({ "large batches, host tier", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
                 return test_host_large(dev, err);
             } });
+            tests.push_back({ "expert profile", test_profile });
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));

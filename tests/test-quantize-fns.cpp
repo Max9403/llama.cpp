@@ -392,6 +392,44 @@ static int test_vec_dot_q(bool verbose) {
     return num_failed;
 }
 
+// Select one packed weight at a time so swapped nibbles cannot cancel in the dot product.
+static int test_vec_dot_nibbles(bool verbose) {
+    constexpr int n = 256;
+    float x[n], y[n] = {}, decoded[n];
+    for (int i = 0; i < n; ++i) {
+        x[i] = ((13*i) % 31 - 15) * (1 + i/32) / 16.0f;
+    }
+
+    int num_failed = 0;
+    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1}) {
+        const auto * dot = ggml_get_type_traits_cpu(type);
+        const auto * act = ggml_get_type_traits_cpu(dot->vec_dot_type);
+        std::vector<uint8_t> qx(ggml_row_size(type, n));
+        std::vector<uint8_t> qy(ggml_row_size(dot->vec_dot_type, n));
+        dot->from_float(x, qx.data(), n);
+        ggml_get_type_traits(type)->to_float(qx.data(), decoded, n);
+
+        // A single value of magnitude 127 gives an exactly representable activation scale.
+        for (int i = 0; i < n; ++i) {
+            y[i] = i % 2 ? -127.0f : 127.0f;
+            act->from_float(y, qy.data(), n);
+            const float ref = y[i]*decoded[i];
+            y[i] = 0.0f;
+            float got = INFINITY;
+            dot->vec_dot(n, &got, 0, qx.data(), 0, qy.data(), 0, 1);
+            if (!(std::fabs(got - ref) <= 1e-5f*std::max(1.0f, std::fabs(ref)))) {
+                printf("%5s packed weight %d: FAILED (ref=%f got=%f)\n", ggml_type_name(type), i, ref, got);
+                ++num_failed;
+                break;
+            }
+        }
+    }
+    if (verbose) {
+        printf("Packed weight dot products: %d failures\n", num_failed);
+    }
+    return num_failed;
+}
+
 // q8_0 nrc=2: bytes 0-7,16-23 and bytes 8-15,24-31 of a block nearly cancel (+-2e5 each, small block sum), so fp32 conversion of the partial sums loses precision.
 // Adjacent blocks use different scales, odd block count tests the tail.
 static int test_vec_dot_q8_0_nrc2_cancel(bool verbose) {
@@ -582,6 +620,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
+    num_failed += test_vec_dot_nibbles(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);

@@ -2314,10 +2314,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // repeated expert ids within a row
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
-        for (int n : {9, 16, 33, 64}) {
+        for (int n : {1, 9, 16, 33, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
         }
     }
+    // Repeated IDs need independent work counters for their output rows.
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0,  GGML_TYPE_F32, 16, 8,  false, 2049, 1, 256, 2080, true));
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 16, true,   128, 1, 256, 0,    true));
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, true,  257, 1, 768, 288, true));
+
+    // The same expert can get several different rows, including a tail after a pair.
+    for (ggml_type ta : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 4, 4, true,  257, 3, 768, 288, true));
+        test_cases.emplace_back(new test_mul_mat_id(ta, GGML_TYPE_F32, 4, 4, false, 257, 2, 768, 288, true, false, 2, true));
+        test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 8, 3, false, 257, 5, 768, 288, true));
+    }
+
+    // Broadcast activation, a partial row tile, skipped experts and a strided scale view.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16, 10, true, 257, 1, 768, 288, true, true, 2, true));
+    test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_MXFP4, GGML_TYPE_BF16, 8, 4, true, 128, 1, 1536, 1, GGML_TYPE_COUNT, true));
 
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 1025, 10, false, 64, 33, 256, 0, true));

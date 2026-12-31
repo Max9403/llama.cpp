@@ -20,6 +20,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-mxfp4.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1500,6 +1501,7 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+    std::vector<ggml_backend_buffer_ptr> packed_experts;
 
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
@@ -2238,6 +2240,32 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Pack only private, writable weights, before any context can use the model.
+    const char * sparse = getenv("LLAMA_MOE_CACHE_SPARSE");
+    if (sparse && strcmp(sparse, "1") == 0 && hparams.llm_ffn_op == LLM_FFN_RELU_SQR && params.use_extra_bufts &&
+            !ml.use_mmap && !ml.files.empty() &&
+            devices.size() == 1 && split_mode != LLAMA_SPLIT_MODE_TENSOR && ggml_mxfp4_upload(devices.front().dev)) {
+        const auto * layout = ggml_mxfp4_32x4_get(cpu_dev);
+        const auto host = ggml_backend_dev_host_buffer_type(devices.front().dev);
+        if (layout && host) {
+            const int64_t start = ggml_time_us();
+            for (const auto & layer : layers) {
+                ggml_tensor * w = layer.ffn_down_exps;
+                if (!w || !w->buffer || ggml_backend_buffer_get_type(w->buffer) != host ||
+                        layer.ffn_gate_exps || layer.ffn_gate_up_exps || ml.lazy.has(w) || hdmd.rot.count(w)) {
+                    continue;
+                }
+                if (auto * view = layout->pack(w)) {
+                    pimpl->packed_experts.emplace_back(view);
+                }
+            }
+            if (!pimpl->packed_experts.empty()) {
+                LLAMA_LOG_INFO("%s: packed %zu sparse MXFP4 expert down projections in %.2f ms\n",
+                        __func__, pimpl->packed_experts.size(), (ggml_time_us() - start)/1000.0);
+            }
+        }
+    }
 
     return true;
 }

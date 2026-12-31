@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <memory>
-#include <utility>
 #include <vector>
 
 // internal ops (custom ops without a function, see ggml_custom_4d)
@@ -11,6 +10,11 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_upload_mxfp4_32x4(ggml_backend_t backend, const ggml_tensor * src, size_t src_offset,
+                                ggml_tensor * dst, size_t dst_offset, size_t size);
+#endif
 
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
@@ -22,7 +26,7 @@ struct ggml_cuda_internal_async {
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them
     std::vector<const ggml_tensor *> calls; // host calls that did not join yet, on the last stream
 
-    // a host call waits on a thread of the CUDA runtime until a thread of the application has called its function:
+    // a captured host call waits on a CUDA runtime thread for an application thread to run the function:
     // the thread that queues the graph, or the one that waits for the backend (see ggml_cuda_internal_async_serve)
     struct host_request {
         ggml_cuda_internal_async * as;
@@ -30,9 +34,9 @@ struct ggml_cuda_internal_async {
         void * user;
         std::atomic<int64_t> n_served{0};
     };
-    std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
-    std::atomic<host_request *>                     pending{nullptr};
-    std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
+    std::vector<std::unique_ptr<host_request>> requests; // captured graphs keep the requests
+    std::atomic<host_request *>                pending{nullptr};
+    const ggml_tensor *                       eager = nullptr; // uncaptured call waiting for event_call
 
     ~ggml_cuda_internal_async();
 };
