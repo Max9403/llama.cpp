@@ -39,6 +39,17 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
 void quantize_row_iq4_nl (const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 
+// Two independently routed activations share one weight row.
+typedef void (*ggml_vec_dot_pair_t)(int n, float * s0, float * s1, const void * x, const void * y0, const void * y1);
+#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
+ggml_vec_dot_pair_t ggml_get_vec_dot_pair(enum ggml_type type);
+#else
+static inline ggml_vec_dot_pair_t ggml_get_vec_dot_pair(enum ggml_type type) {
+    (void) type;
+    return NULL;
+}
+#endif
+
 // Dot product
 void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);

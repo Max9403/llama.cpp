@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "arch/x86/sparse-mxfp4.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1606,62 +1607,53 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
-    const struct ggml_tensor * ids,
-    const int64_t cur_a,
     const int64_t ir0_start,
     const int64_t ir0_end,
     const int64_t ir1_start,
     const int64_t ir1_end,
     const char * src0_cur,
-    const struct mmid_row_mapping * matrix_rows,
-    const size_t row_size,
-    const bool src1_cont,
-    const void * wdata) {
+    const struct mmid_row_mapping * expert_rows,
+    const char * data,
+    const size_t stride,
+    const size_t token_stride,
+    ggml_vec_dot_pair_t vec_dot_pair) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const enum ggml_type type = src0->type;
 
-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
-    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    ggml_vec_dot_t const vec_dot = type_traits_cpu[type].vec_dot;
     // stores the result: F32 is copied, BF16 is rounded
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
-    float tmp[16];
+    float tmp[16], tmp2[16];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
-                const int64_t _i12 = ir1; // logical row index for this expert
-
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, _i12);
-                const int id       = row_mapping.i1; // selected expert index
-
-                const int64_t  i11 = id % ne11;
-                const int64_t  i12 = row_mapping.i2; // row index in src1
-
-                const int64_t  i1 = id;  // selected expert index
-                const int64_t  i2 = i12; // row
-
-                // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
-                //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
-                //       the original src1 data pointer, so we should index using the indices directly
-                // TODO: this is a bit of a hack, we should probably have a better way to handle this
-                const char * src1_col = (const char *) wdata +
-                    (src1_cont || src1->type != vec_dot_type
-                    ? (i11      + i12*ne11)*row_size
-                    : (i11*nb11 + i12*nb12));
-
-                char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
-
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+            const int64_t end = MIN(iir1 + blck_1, ir1_end);
+            const int64_t count = MIN(blck_0, ir0_end - iir0);
+            for (int64_t ir1 = iir1; ir1 < end; ++ir1) {
+                const struct mmid_row_mapping a = expert_rows[ir1];
+                const char * col = data + (a.i1 % ne11)*stride + a.i2*token_stride;
+                char * out = (char *) dst->data + a.i1*nb1 + a.i2*nb2 + iir0*nb0;
+                const char * w = src0_cur + iir0*nb01;
+                if (vec_dot_pair && ir1 + 1 < end) {
+                    const struct mmid_row_mapping b = expert_rows[++ir1];
+                    const char * col2 = data + (b.i1 % ne11)*stride + b.i2*token_stride;
+                    char * out2 = (char *) dst->data + b.i1*nb1 + b.i2*nb2 + iir0*nb0;
+                    for (int64_t i = 0; i < count; ++i) {
+                        vec_dot_pair(ne00, tmp + i, tmp2 + i, w + i*nb01, col, col2);
+                    }
+                    from_float_dst(tmp2, out2, count);
+                } else {
+                    for (int64_t i = 0; i < count; ++i) {
+                        vec_dot(ne00, tmp + i, 0, w + i*nb01, 0, col, 0, 1);
+                    }
                 }
-
-                from_float_dst(tmp, dst_col + iir0*nb0, MIN(iir0 + blck_0, ir0_end) - iir0);
+                from_float_dst(tmp, out, count);
             }
         }
     }
@@ -1745,8 +1737,6 @@ static void ggml_compute_forward_mul_mat_id(
 
     const enum ggml_type type = src0->type;
 
-    const bool src1_cont = ggml_is_contiguous(src1);
-
     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
 
@@ -1774,14 +1764,18 @@ static void ggml_compute_forward_mul_mat_id(
         incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
     }
 
-    int64_t * matrix_row_counts = // [n_as]
-        incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
+    // For one token, each route is its own group, even when two routes select the same expert.
+    const bool single_token = ids->ne[1] == 1;
+    const int n_groups = single_token ? n_ids : n_as;
+    int64_t * matrix_row_counts = NULL;
+    struct mmid_row_mapping * matrix_rows = NULL;
+    if (!single_token) {
+        matrix_row_counts = incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
+        matrix_rows = incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
+    }
 
-    struct mmid_row_mapping * matrix_rows = // [n_as][ids->ne[0]*ids->ne[1]]
-        incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
-
-    char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
-        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
+    char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_groups]
+        incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * (size_t) n_groups, CACHE_LINE_SIZE);
 
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
@@ -1800,23 +1794,16 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
 
-#if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = ith; i12 < ne12; i12 += nth) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                               ne10);
-                }
-            }
-        }
-#else
+        const int64_t bs = ggml_blck_size(vec_dot_type);
+        const int64_t ne10_block_start = (ith * (ne10/bs)) / nth;
+        const int64_t ne10_block_end = ((ith + 1) * (ne10/bs)) / nth;
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                    // Broadcast rows can still be needed by another expert.
+                    if (ne11 > 1 && ne11 == n_ids && *(const int32_t *) ((const char *) ids->data + i11*ids->nb[0] + i12*ids->nb[1]) == -1) {
+                        continue;
+                    }
                     const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
                     void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
                     if (src1->type == GGML_TYPE_BF16) {
@@ -1827,10 +1814,9 @@ static void ggml_compute_forward_mul_mat_id(
                 }
             }
         }
-#endif
     }
 
-    if (ith == 0) {
+    if (!single_token && ith == 0) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
@@ -1853,28 +1839,82 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     // reset current_chunk
-    for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+    for (int group = ith; group < n_groups; group += nth) {
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + group);
         *current_chunk_ctr = nth;
     }
 
     ggml_barrier(params->threadpool);
+    const bool converted = src1->type != vec_dot_type;
+    const char * data = converted ? params->wdata : src1->data;
+    const size_t stride = converted ? ggml_row_size(vec_dot_type, ne10) : nb11;
+    const size_t token_stride = converted ? ne11*stride : nb12;
+    const ggml_vec_dot_pair_t vec_dot_pair = !single_token && !params->use_ref ? ggml_get_vec_dot_pair(type) : NULL;
+#ifdef GGML_CPU_SPARSE_MXFP4
+    const struct ggml_mxfp4_32x4 * layout = type == GGML_TYPE_MXFP4 && src0->buffer && !ggml_backend_buffer_is_host(src0->buffer)
+        ? ggml_cpu_mxfp4_32x4() : NULL;
+    const bool packed = layout && layout->buft == ggml_backend_buffer_get_type(src0->buffer);
+    const struct ggml_mxfp4_input * broadcast = NULL;
+    if (type == GGML_TYPE_MXFP4 && !packed && ne11 == 1 && !params->use_ref) {
+        broadcast = ggml_cpu_mxfp4_prepare(data, ne00, ids->ne[1], token_stride);
+    }
+#endif
 
-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int64_t cne1 = matrix_row_counts[cur_a];
-
-        if (cne1 == 0) {
-            continue;
+    for (int group = 0; group < n_groups; ++group) {
+        const struct mmid_row_mapping row = { group, 0 };
+        const struct mmid_row_mapping * rows;
+        int cur_a;
+        int64_t cne1;
+        if (single_token) {
+            cur_a = *(const int32_t *) ((const char *) ids->data + group*ids->nb[0]);
+            GGML_ASSERT(cur_a >= -1 && cur_a < n_as);
+            if (cur_a == -1) {
+                if (ith == 0) {
+                    memset((char *) dst->data + group*nb1, 0, ne0*nb0);
+                }
+                continue;
+            }
+            rows = &row;
+            cne1 = 1;
+        } else {
+            cur_a = group;
+            cne1 = matrix_row_counts[cur_a];
+            if (cne1 == 0) {
+                continue;
+            }
+            rows = &MMID_MATRIX_ROW(cur_a, 0);
         }
 
+#ifdef GGML_CPU_SPARSE_MXFP4
+        if (broadcast || packed) {
+            const char * weights = (const char *) src0->data + cur_a*nb02;
+            for (int64_t j = 0; j < cne1; j += GGML_MXFP4_BATCH) {
+                const int n = MIN(cne1 - j, GGML_MXFP4_BATCH);
+                const void * inputs[GGML_MXFP4_BATCH];
+                void * outputs[GGML_MXFP4_BATCH];
+                int32_t tokens[GGML_MXFP4_BATCH];
+                for (int l = 0; l < n; ++l) {
+                    const struct mmid_row_mapping a = rows[j + l];
+                    tokens[l] = a.i2;
+                    inputs[l] = data + (a.i1 % ne11)*stride + a.i2*token_stride;
+                    outputs[l] = (char *) dst->data + a.i1*nb1 + a.i2*nb2;
+                }
+                if (broadcast) {
+                    ggml_cpu_mul_mat_mxfp4_broadcast(weights, broadcast, tokens, outputs, n, dst->type, ne01, nb01, ith, nth);
+                } else {
+                    ggml_cpu_mul_mat_mxfp4_32x4(weights, inputs, outputs, n, dst->type, ne00, ne01, ith, nth, params->use_ref);
+                }
+            }
+            continue;
+        }
+#endif
+
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) rows, tiled_scratch)) {
             continue;
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
@@ -1900,7 +1940,7 @@ static void ggml_compute_forward_mul_mat_id(
 
         int current_chunk = ith;
 
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + group);
 
         while (current_chunk < nchunk0 * nchunk1) {
             const int64_t ith0 = current_chunk % nchunk0;
@@ -1913,10 +1953,9 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, src0, src1,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
-            );
+                src0_cur, rows, data, stride, token_stride, vec_dot_pair);
 
             if (nth >= nchunk0 * nchunk1) {
                 break;
@@ -3103,12 +3142,14 @@ struct ggml_cplan ggml_graph_plan(
                         if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
                         }
-                        // matrix_row_counts
-                        cur += n_as * sizeof(int64_t) + sizeof(int64_t);
-                        // matrix_rows
-                        cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                        const bool single_token = ids->ne[1] == 1;
+                        if (!single_token) {
+                            // matrix_row_counts and matrix_rows
+                            cur += n_as * sizeof(int64_t) + sizeof(int64_t);
+                            cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                        }
                         // atomic_current_chunk
-                        cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                        cur += CACHE_LINE_SIZE*(size_t) (single_token ? ids->ne[0] : n_as) + CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);

@@ -282,6 +282,7 @@ static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_NEMOCHONK:
             return true;
         default:
             return false;
@@ -409,6 +410,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 128;
         n_head = 16;
         n_ff   = 192;
+    } else if (arch == LLM_ARCH_NEMOCHONK) {
+        n_ff = 288; // 288 KiB per expert for the host cache tests
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_METIS16) {
@@ -1032,7 +1035,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_NEMOCHONK) {
         std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
         kv[1] = 1;
-        ff[0] = ff_exp[1] = n_ff;
+        ff[0] = n_ff;
+        std::fill(ff_exp.begin() + 1, ff_exp.end(), n_ff);
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
         ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
@@ -1283,7 +1287,8 @@ static bool check_causal_attn_toggle(
 
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+        size_t moe_cache_size, float moe_cache_cpu_share) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
     const uint32_t n_draft_max = 2;
@@ -1292,7 +1297,10 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_ctx           = 0;
     ctx_params.n_threads       = 4;
     ctx_params.n_threads_batch = 4;
-    ctx_params.n_ubatch        = 64;
+    // Fit the rollback tail exactly. Double the two-token cache for non-host experts.
+    ctx_params.n_ubatch        = moe_cache_size ? n_draft_max + 1 : 64;
+    ctx_params.moe_cache_size  = moe_cache_cpu_share > 0 ? moe_cache_size : 2*moe_cache_size;
+    ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
     ctx_params.n_rs_seq        = n_draft_max;
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
@@ -1560,6 +1568,104 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+static void test_nemochonk_mtp_shard(size_t seed, float stdev) {
+    struct files {
+        std::string base = (std::filesystem::temp_directory_path() / ("nemochonk-" + std::to_string(std::random_device{}()))).string();
+        std::string main = base + ".gguf";
+        std::string head = base + "-mtp.gguf";
+        ~files() {
+            std::remove(main.c_str());
+            std::remove(head.c_str());
+        }
+    } paths;
+
+    ggml_backend_dev_t cpu[] = { nullptr };
+    auto params = llama_model_default_params();
+    params.devices = cpu;
+    params.load_mode = LLAMA_LOAD_MODE_NONE;
+    params.progress_callback = silent_model_load_progress;
+    auto meta = get_gguf_ctx(LLM_ARCH_NEMOCHONK, true);
+    auto write_model = [&](bool draft, const char * mismatch = nullptr) {
+        gguf_context_ptr out(gguf_init_empty());
+        gguf_set_kv(out.get(), meta.get());
+        if (draft) {
+            kv_writer kv(LLM_ARCH_NEMOCHONK, out.get());
+            kv.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(3));
+            kv.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+            kv.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 1, 1});
+            kv.add_kv(LLM_KV_FEED_FORWARD_LENGTH, std::vector<uint32_t>{288, 0, 0});
+            kv.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{0, 288, 288});
+        }
+        struct data {
+            tensor_data_params init;
+            gguf_context * dst;
+            const char * mismatch;
+            bool draft;
+        } d = { {seed, stdev, false}, out.get(), mismatch, draft };
+        auto mp = params;
+        mp.load_mtp = draft;
+        gguf_context_ptr fixture(gguf_init_empty());
+        gguf_set_kv(fixture.get(), out.get());
+        llama_model_ptr model(llama_model_init_from_user(fixture.get(), [](ggml_tensor * t, void * ud) {
+            auto & d = *static_cast<data *>(ud);
+            if (d.draft && strncmp(t->name, "blk.", 4) == 0 && strncmp(t->name, "blk.2.", 6) != 0) {
+                return;
+            }
+            set_tensor_data(t, &d.init);
+            if (d.mismatch && strcmp(t->name, d.mismatch) == 0) {
+                static_cast<uint8_t *>(t->data)[ggml_nbytes(t) - 1] ^= 1;
+            }
+            gguf_add_tensor(d.dst, t);
+        }, &d, mp));
+        if (mismatch && strcmp(mismatch, "metadata") == 0) {
+            gguf_set_val_u32(out.get(), "nemochonk.attention.indexer.top_k", 77);
+        }
+        if (!model || !gguf_write_to_file(out.get(), (draft ? paths.head : paths.main).c_str(), false)) {
+            throw std::runtime_error("could not write MTP shard fixture");
+        }
+    };
+
+    write_model(false);
+    write_model(true);
+    const char * pair[] = { paths.main.c_str(), paths.head.c_str() };
+    auto load = [&]() { return llama_model_ptr(llama_model_load_from_splits(pair, 2, params)); };
+    llama_model_ptr trunk(llama_model_load_from_file(pair[0], params));
+    if (!trunk || llama_model_n_layer_nextn(trunk.get()) != 0 || load()) {
+        throw std::runtime_error("expected a trunk and ordinary duplicate rejection without MTP");
+    }
+
+    params.load_mtp = true;
+    params.lazy_mode = LLAMA_LAZY_MODE_ON;
+    {
+        auto shared = load();
+        if (!shared || llama_model_n_layer(shared.get()) != 2 || llama_model_n_layer_nextn(shared.get()) != 1 ||
+                llama_quant_get_tensors(shared.get(), "token_embd.weight").size() != 1 ||
+                llama_quant_get_tensors(shared.get(), "output.weight").size() != 1) {
+            throw std::runtime_error("MTP shard did not reuse the two weight tables");
+        }
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_threads = cp.n_threads_batch = 2;
+        llama_context_ptr target(llama_init_from_model(shared.get(), cp));
+        llama_context_ptr original(llama_init_from_model(trunk.get(), cp));
+        cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cp.ctx_other = target.get();
+        llama_context_ptr draft(llama_init_from_model(shared.get(), cp));
+        const auto tokens = get_tokens(8, 128, seed);
+        if (!target || !original || !draft || !(nmse(get_logits(trunk.get(), original.get(), tokens),
+                                                  get_logits(shared.get(), target.get(), tokens)) < 1e-8)) {
+            throw std::runtime_error("shared MTP head changed the target logits or failed to initialize");
+        }
+    }
+    for (const char * bad : {"token_embd.weight", "output.weight", "metadata"}) {
+        write_model(true, bad);
+        if (load()) {
+            throw std::runtime_error(std::string("accepted incompatible MTP shard: ") + bad);
+        }
+    }
+    LOG_INF("%s: shared MTP logits and mismatch checks passed\n", __func__);
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1816,7 +1922,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                  arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev,
+                                    dc.moe_cache_size, dc.moe_cache_cpu_share);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
@@ -2414,6 +2521,9 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_NEMOCHONK) && (!target_backend || strcmp(target_backend, "CPU") == 0)) {
+            test_nemochonk_mtp_shard(seed, stdev);
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }

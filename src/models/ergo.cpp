@@ -8,6 +8,7 @@ void llama_model_ergo::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
+    hparams.llm_ffn_op = LLM_FFN_RELU_SQR;
 
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
         hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
@@ -152,7 +153,7 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     layer.ffn_down_exps,
                     layer.ffn_exp_probs_b,
                     n_expert, n_expert_used,
-                    LLM_FFN_RELU_SQR,
+                    hparams.llm_ffn_op,
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,

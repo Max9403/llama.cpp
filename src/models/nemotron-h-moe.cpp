@@ -126,7 +126,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
                 layer.ffn_down_exps,
                 layer.ffn_exp_probs_b,
                 n_expert, n_expert_used,
-                LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                hparams.llm_ffn_op, hparams.expert_weights_norm,
                 hparams.expert_weights_scale,
                 LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
                 il,

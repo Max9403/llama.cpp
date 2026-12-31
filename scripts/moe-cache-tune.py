@@ -17,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -475,11 +476,42 @@ def gguf_tensor_sizes(path):
     return {name: (infos[i + 1][0] if i + 1 < len(infos) else end) - off for i, (off, name) in enumerate(infos)}
 
 
-def expert_mib(path, shards=()):
+def model_sizes(path, shards=()):
     sizes = {}
     for p in model_files(path, shards):
         sizes.update(gguf_tensor_sizes(p))
-    return sum(v for k, v in sizes.items() if EXPS_RE.search(k)) / 2**20
+    return sizes
+
+
+def expert_mib(path, shards=()):
+    return sum(v for k, v in model_sizes(path, shards).items() if EXPS_RE.search(k)) / 2**20
+
+
+def placement_plan(sizes, cutoff, cache_mib, steps):
+    """Trade whole routed layers for cache space. -ncmoe counts blocks, including dense ones."""
+    layers = {}
+    draft = {int(m[1]) for name in sizes if (m := re.match(r"blk\.(\d+)\.nextn\.", name))}
+    for name, size in sizes.items():
+        m = re.match(r"blk\.(\d+)", name)
+        if m and EXPS_RE.match(name, m.end()) and name.endswith(".weight") and int(m[1]) not in draft:
+            il = int(m.group(1))
+            layers[il] = layers.get(il, 0) + size
+    on_gpu = sorted(il for il in layers if il >= cutoff)
+    if not layers or len(on_gpu) == len(layers):
+        sys.exit("the starting -ncmoe must put at least one routed layer on the host")
+    if steps > len(on_gpu):
+        sys.exit(f"only {len(on_gpu)} more routed layers can move to the host")
+    host = sum(layers.values()) - sum(layers[il] for il in on_gpu)
+    moved = 0
+    result = []
+    for i in range(steps + 1):
+        if i:
+            il = on_gpu[i - 1]
+            cutoff = il + 1
+            moved += layers[il]
+        result.append(dict(cutoff=cutoff, gpu_layers=len(on_gpu) - i, host_bytes=host + moved,
+                           cache_mib=cache_mib + moved // 2**20))
+    return result
 
 
 # server runs
@@ -502,9 +534,13 @@ def cache_stats(log):
     return r
 
 
+def host_expert_mib(log):
+    return sum(map(float, re.findall(r"MoE cache size =\s+[0-9.]+ MiB for ([0-9.]+) MiB of host experts", log)))
+
+
 def device_room(log):
     """host experts, cache device, its free memory at load and the memory the model uses on it"""
-    host = sum(float(x) for x in re.findall(r"MoE cache size =\s+[0-9.]+ MiB for ([0-9.]+) MiB of host experts", log))
+    host = host_expert_mib(log)
     m = re.search(r"(\S+) MoE cache size =", log)
     if host == 0 or not m:
         sys.exit("no MoE cache: the experts must be in host memory (-cmoe, -ncmoe or -ot)")
@@ -515,21 +551,29 @@ def device_room(log):
     return host, m.group(1), free[m.group(1)], used
 
 
-def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
-    """two generations with the cache, reused if already in out"""
+def run_server(cmd, out, mib, share, n_predict, seed, label, warm, *, trace=True):
+    """Run two generations. Only calibration runs use a routing trace or reuse saved measurements."""
     base = os.path.join(out, f"run-{mib}-{share:g}")
-    if os.path.isfile(base + ".json") and os.path.isfile(base + ".trace"):
+    if trace and os.path.isfile(base + ".json") and os.path.isfile(base + ".trace"):
         r = json.load(open(base + ".json"))
     else:
-        warm()
+        if warm:
+            warm()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         args = cmd + ["--host", "127.0.0.1", "--port", str(port), "-lv", "4", "--moe-cache-mib", str(mib), "--moe-cache-cpu-share", str(share)]
+        env = os.environ.copy()
+        if trace:
+            env["LLAMA_MOE_CACHE_TRACE"] = base + ".trace"
+        else:
+            # Tracing disables the in-graph cache. Do not let a run train the next placement.
+            env.pop("LLAMA_MOE_CACHE_TRACE", None)
+            env.pop("LLAMA_MOE_CACHE_PROFILE_OUT", None)
         timings: list = []
         for attempt in range(2):
             with open(base + ".log", "w") as log:
-                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace"),
+                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env,
                                         creationflags=NEW_GROUP)
             try:
                 while True:
@@ -542,8 +586,10 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
                         pass
                     time.sleep(1)
                 n = min(n_predict, http(port, "/props")["default_generation_settings"]["n_ctx"] - 256)
+                if not trace and n < n_predict:
+                    sys.exit(f"increase the server context to at least {n_predict + 256} for this sweep")
                 timings = [http(port, "/completion", {"prompt": PROMPT, "n_predict": n, "ignore_eos": True, "cache_prompt": False,
-                                                      "temperature": 0.8, "top_p": 0.95, "seed": seed + k})["timings"] for k in (0, 1)]
+                                                      "temperature": 0.8 if trace else 0.0, "top_p": 0.95, "seed": seed + k})["timings"] for k in (0, 1)]
             finally:
                 try:
                     proc.send_signal(STOP_SIGNAL)
@@ -553,27 +599,82 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
                 finally:
                     proc.kill()  # no-op once it exited, else the clean stop failed
             # the second generation has a warmer cache, it is much slower only if the machine is busy
-            if timings[1]["predicted_per_second"] > timings[0]["predicted_per_second"] / 1.5 or attempt == 1:
+            if not trace or timings[1]["predicted_per_second"] > timings[0]["predicted_per_second"] / 1.5 or attempt == 1:
                 break
             logger.info("  slower second generation, machine busy? running again")
-        r = cache_stats(open(base + ".log", errors="replace").read())
+        with open(base + ".log", errors="replace") as log:
+            text = log.read()
+        r = cache_stats(text)
         r.update(mib=mib, share=share, ms=sum(t["predicted_ms"] for t in timings), tokens=sum(t["predicted_n"] for t in timings))
-        json.dump(r, open(base + ".json", "w"))
-        logger.info(f"{label} {mib} MiB, share {share:g}: {1000 * r['tokens'] / r['ms']:.1f} t/s")
+        if not trace:
+            if r["hits"] + r["misses"] == 0 or r["tokens"] != 2 * n_predict:
+                sys.exit(f"missing cache activity or incomplete generation, see {base}.log")
+            # The first token of each request comes from the prompt, outside predicted_ms.
+            r["steps"] = r["tokens"] - len(timings)
+            r["host_mib"] = host_expert_mib(text)
+        with open(base + ".json", "w") as data:
+            json.dump(r, data)
+        logger.info(f"{label} {mib} MiB, share {share:g}: {1000 * r.get('steps', r['tokens']) / r['ms']:.1f} t/s")
     r["hit"] = 100 * r["hits"] / max(r["hits"] + r["misses"], 1)
     return r
+
+
+def sweep(cmd, out, steps, tokens, plan_only):
+    ap = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ap.add_argument("-ncmoe", "--n-cpu-moe", type=int, required=True)
+    ap.add_argument("--moe-cache-mib", type=int, required=True)
+    ap.add_argument("--moe-cache-cpu-share", type=float, default=0.0)
+    args, cmd = ap.parse_known_args(cmd)
+    if steps <= 0 or tokens < 2 or args.moe_cache_mib <= 0 or not 0 <= args.moe_cache_cpu_share <= 1:
+        ap.error("use positive steps and cache size, at least two tokens and a CPU share in [0, 1]")
+    if any(a in cmd for a in ("-cmoe", "--cpu-moe", "--moe-cache-fit")):
+        ap.error("a placement sweep needs explicit -ncmoe, not -cmoe or --moe-cache-fit")
+    model = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("-m", "--model")), None)
+    if model is None:
+        ap.error("the server command needs -m")
+    plan = placement_plan(model_sizes(model, shard_args(cmd)), args.n_cpu_moe, args.moe_cache_mib, steps)
+    rows = [[p["cutoff"], p["gpu_layers"], f"{p['host_bytes'] / 2**30:.2f}", p["cache_mib"]] for p in plan]
+    header = ["-ncmoe", "GPU expert layers", "host experts GiB", "cache MiB"]
+    if plan_only:
+        say(table(header, rows))
+        return
+
+    os.makedirs(out, exist_ok=True)
+    root = tempfile.mkdtemp(prefix="sweep-", dir=out)
+    logger.info("placement results in %s", root)
+    for i, (p, row) in enumerate(zip(plan, rows)):
+        server = cmd + ["-ncmoe", str(p["cutoff"])]
+        directory = os.path.join(root, str(p["cutoff"]))
+        os.mkdir(directory)
+        r = run_server(server, directory, p["cache_mib"], args.moe_cache_cpu_share,
+                       tokens, 1, f"{i + 1}/{len(plan)}", None, trace=False)
+        if abs(r["host_mib"] - p["host_bytes"] / 2**20) > 1:
+            sys.exit(f"server host expert size differs from the plan; check GPU layers and overrides in {directory}")
+        row.extend([f"{1000 * r['steps'] / r['ms']:.2f}", f"{r['hit']:.2f}%", r["cpu"], f"{r['up_mib']:.2f}"])
+    say(table(header + ["t/s", "hits", "CPU experts", "upload MiB"], rows))
+
+
+def prepare_calibration(out, cmd):
+    os.makedirs(out, exist_ok=True)
+    command = os.path.join(out, "command.txt")
+    current = shlex.join(cmd)
+    if os.path.isfile(command):
+        with open(command) as f:
+            if f.read() == current:
+                return
+        # Sweep directories and unrelated files may share --out with calibration data.
+        for entry in os.scandir(out):
+            if entry.is_file() and re.fullmatch(r"run-\d+-[\d.]+\.(json|log|trace)", entry.name):
+                os.remove(entry.path)
+    with open(command, "w") as f:
+        f.write(current)
 
 
 def tune(cmd, out, max_mib):
     model = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("-m", "--model")), None)
     if model is None:
         sys.exit("the server command needs -m")
-    os.makedirs(out, exist_ok=True)
-    command = os.path.join(out, "command.txt")
-    if os.path.isfile(command) and open(command).read() != shlex.join(cmd):
-        for f in os.listdir(out):
-            os.remove(os.path.join(out, f))
-    open(command, "w").write(shlex.join(cmd))
+    prepare_calibration(out, cmd)
 
     shards = shard_args(cmd)
     files = model_files(model, shards)
@@ -643,10 +744,13 @@ def tune(cmd, out, max_mib):
 
 def main():
     ap = argparse.ArgumentParser(description="picks --moe-cache-mib and --moe-cache-cpu-share for a llama-server command",
-                                 usage="%(prog)s [--max-mib N] [--out DIR] [--markdown] -- llama-server -m model.gguf -cmoe [args]")
+                                 usage="%(prog)s [options] -- llama-server -m model.gguf [args]")
     ap.add_argument("--max-mib", type=int, help="largest cache in MiB (default: what fits)")
     ap.add_argument("--out", default="moe-cache-tune", help="run directory, reused for the same command (default: moe-cache-tune)")
     ap.add_argument("--markdown", action="store_true", help="Markdown tables")
+    ap.add_argument("--sweep-layers", type=int, help="move this many more routed layers to the host, growing the cache by their weight size")
+    ap.add_argument("--plan-only", action="store_true", help="show sweep placements from GGUF headers without starting a server")
+    ap.add_argument("--tokens", type=int, help="tokens per generation in a placement sweep (default: 1024)")
     ap.add_argument("cmd", nargs=argparse.REMAINDER, help="llama-server command")
     args = ap.parse_args()
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
@@ -655,6 +759,13 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     FMT["markdown"] = args.markdown
     FMT["tty"] = sys.stdout.isatty() and not args.markdown
+    if args.sweep_layers is not None:
+        if args.max_mib is not None:
+            ap.error("--max-mib is for tuning; specify the starting --moe-cache-mib on the server command for a sweep")
+        sweep(cmd, args.out, args.sweep_layers, args.tokens if args.tokens is not None else 1024, args.plan_only)
+        return
+    if args.plan_only or args.tokens is not None:
+        ap.error("--plan-only and --tokens require --sweep-layers")
     tune(cmd, args.out, args.max_mib)
 
 

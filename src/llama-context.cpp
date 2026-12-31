@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-mxfp4.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1412,6 +1413,10 @@ void llama_context::synchronize() {
         }
         n_p_eval += n_queued_tokens;
     }
+    if (moe_cache && n_queued_tokens > 0) {
+        moe_cache->observe_decode(t_compute_start_us, last_ubatch_tokens == n_queued_tokens ? n_queued_tokens : 0);
+        last_ubatch_tokens = 0;
+    }
 
     // get a more accurate load time, upon first eval
     if (n_queued_tokens > 0 && !has_evaluated_once) {
@@ -2405,6 +2410,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    last_ubatch_tokens = ubatch.n_tokens;
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -3181,8 +3187,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         sched_need_reserve = true;
     }
 
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
+    // A draft can wait on device rows without reading logits. Only backend synchronization serves pending MoE host calls.
+    if (moe_cache && cparams.moe_cache_cpu_share > 0.0f && (write_h_nextn || layer_inp_dev)) {
+        synchronize();
+    }
 
     return 0;
 }
@@ -3792,6 +3800,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    const auto unpack = ggml_is_mxfp4_32x4(src) ? ggml_mxfp4_upload(ggml_backend_get_device(backend)) : nullptr;
+    if (!unpack && !ggml_backend_buffer_is_host(src->buffer)) {
+        return false;
+    }
+    auto upload = [&](size_t offset, size_t size) {
+        if (unpack) {
+            unpack(backend, src, offset, dst, offset, size);
+        } else if (!lctx->moe_cache || !lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        }
+    };
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3811,8 +3831,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            if (next < e) {
+                upload(next*expert_size, (e - next)*expert_size);
             }
             e   += n;
             next = e;
@@ -3822,8 +3842,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        if (size > 0) {
+            upload(offset, size);
         }
 
         first = last + 1;

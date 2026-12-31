@@ -931,9 +931,8 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
-// The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
-// 31 nodes, so k <= 15; larger values use the per-operation path.
-static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
+// The ext matcher accepts k = 16; the fixed-size matcher is limited to 31 nodes.
+static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 16;
 
 struct ggml_cuda_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
@@ -1007,13 +1006,13 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         return false;
     }
 
-    const int     n_expert_used = (int) weighted->ne[1];
+    const int64_t n_expert_used = weighted->ne[1];
     const int64_t n_tokens      = weighted->ne[2] * weighted->ne[3];
     if (n_expert_used < 2 || n_expert_used > MOE_WEIGHTED_REDUCTION_MAX_EXPERTS) {
         return false;
     }
 
-    const int node_count = 2 * n_expert_used + mul_count - 1;
+    const int node_count = 2 * (int) n_expert_used + mul_count - 1;
     if (node_idx + node_count > cgraph->n_nodes) {
         return false;
     }
@@ -1065,7 +1064,17 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     }
 
     const int output_idx = node_idx + node_count - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
+    bool can_fuse;
+    if (node_count < 32) {
+        can_fuse = ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1);
+    } else {
+        std::vector<int> idxs(node_count);
+        for (int i = 0; i < node_count; ++i) {
+            idxs[i] = node_idx + i;
+        }
+        can_fuse = ggml_can_fuse_subgraph_ext(cgraph, idxs.data(), node_count, ops.data(), &output_idx, 1);
+    }
+    if (!can_fuse) {
         return false;
     }
 

@@ -66,11 +66,72 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
 
+## Comparing fixed layers with a larger cache
+
+Start with a working single-GPU command and an explicit CPU layer cutoff and cache size:
+
+```bash
+python3 scripts/moe-cache-tune.py --sweep-layers 2 --plan-only -- build/bin/llama-server -m model.gguf -ngl all -fit off -ncmoe 34 --moe-cache-mib 2265 --moe-cache-cpu-share 0.95 -c 2048
+```
+
+The plan reads the GGUF headers without loading the model. Each step moves the next routed layer to the host and adds the freed expert weight bytes to the cache, rounded down to whole MiB. Dense layers count toward `-ncmoe` but do not buy cache space. This keeps the estimated GPU expert budget constant, not total VRAM. Check host RAM for the last placement and leave room for KV, work buffers and alignment. Do not combine the sweep with other expert placement overrides.
+
+Remove `--plan-only` to run two greedy generations per placement, 1024 tokens each by default (`--tokens N`). Allow at least 256 additional context positions for the prompt. The reported speed excludes loading and prompt processing. Each placement starts a fresh server with the same admission policy and input heat profile. The sweep does not record routing traces or update the profile. It writes logs and measurements in a new directory under `--out`.
+
+## Choosing a policy for a server
+
+Start with the cache size and CPU share you measured for the model. For example, on a machine with enough RAM for the host experts, compare these options with the same prompt and cache budget:
+
+```bash
+build/bin/llama-server -m model.gguf -ngl all -cmoe -lm dio --moe-cache-mib 6105 --moe-cache-cpu-share 0.95
+```
+
+Set environment variables on the server process before it loads the model:
+
+- Leave `LLAMA_MOE_CACHE_ADAPTIVE` unset or set it to `0` to keep the requested split. Try `admit` when uploads limit decode speed. The CPU may then handle more misses than requested, which can change floating-point results and generated tokens.
+- For a long-running server with [compatible MXFP4 experts](#sparse-expert-down-projections), try `LLAMA_MOE_CACHE_SPARSE=1` separately. Include the extra load time when comparing short runs.
+- Leave timing-based balancing and CPU prefetch off while comparing policies. Use the same input profile for each run and write results to separate files.
+
+You do not need an environment variable for the CUDA single-token scheduling optimization. With in-graph CPU sharing, the device can process cache hits and new uploads together when the requested GPU share of all selected experts is less than one expert but greater than zero. This does not change the admission policy.
+
+## Reusing expert heat
+
+Set `LLAMA_MOE_CACHE_PROFILE_OUT=experts.bin` for a normal run with the MoE cache enabled. On clean shutdown, the main context saves the recent use of each expert. The cache counts a selected expert once per layer per ubatch and halves its score every 128 tokens seen by that layer. Warmup copies and large batches that bypass the cache do not count.
+
+On the next run, set `LLAMA_MOE_CACHE_PROFILE=experts.bin`. Each group loads its hottest experts first, up to its slot budget. Borrowed slots become available on the first small ubatch. The cache keeps adapting as requests arrive. With `LLAMA_MOE_CACHE_WARMUP=0`, the cache restores the scores without copying experts in advance.
+
+Set both variables to the same file to update it on exit. Use a separate file per model and workload, with one writer per file. A profile with a different architecture, model name, layer count or expert count prevents context creation.
+
+## Adaptive expert promotion
+
+Set `LLAMA_MOE_CACHE_ADAPTIVE=admit` to compare each candidate with the expert it would evict. When two or more tokens in the same ubatch select an expert, it gets one extra use for this decision. Its saved heat still counts one use. The CPU computes rejected candidates unless they need a slot that another expert of the same token already uses. The CPU share can exceed the requested quota. Hits still run on the GPU.
+
+Set `LLAMA_MOE_CACHE_ADAPTIVE=1` to also tune the split during generation. The cache tries a CPU quota up to 2.5 percentage points above or below `--moe-cache-cpu-share`. With in-graph CPU work and cache warmup, it estimates the cost of promoting an expert from the warmup upload rate and the time spent computing misses on the CPU. Without those measurements it uses the quota-based threshold.
+
+The cache compares four 16-step windows in original, trial, trial, original order. Both trial medians must beat their paired original by more than 2% to keep the change. The cache discards a trial if the upper quartile of step times exceeds 1.5 times the lower quartile, or on Linux if other processes use more than four CPU cores on average during a window. Timing can change expert placement and floating-point results. Use `admit` for a repeatable policy without timing probes.
+
+Both modes apply to ubatches of up to 8 tokens with a full cache, a CPU share between 0 and 1 (exclusive), and at most 64 experts selected per token. The timing trial restarts when the ubatch size changes. A synchronization covering multiple ubatches cancels the trial. Routing traces keep the fixed policy.
+
+## Next-layer CPU prefetch
+
+Set `LLAMA_MOE_CACHE_PREFETCH=1` to try CPU cache hints with in-graph CPU experts on GCC or Clang builds. The cache learns which layer runs next and predicts one expert that the CPU used on consecutive visits to that layer. It hints up to 16 KiB of the input projection while the current layer runs. The hints do not change routing or reserve GPU slots. Check the prediction and use counts at shutdown. Leave this off if extra memory traffic slows generation.
+
+## Sparse expert down projections
+
+For long-running inference with CPU experts (`-cmoe` or `-ncmoe`), set `LLAMA_MOE_CACHE_SPARSE=1` before loading with `-lm none`, `-lm dio` or `-lm mlock`. This packs eligible MXFP4 down projections in place once at load time. It does not change the GGUF or keep a second copy of the weights. Short runs may spend more time packing than they save.
+
+The CPU skips groups of four inputs only when their quantized contribution is zero. CUDA restores normal MXFP4 order when it uploads an expert. This needs ungated squared ReLU experts, a single CUDA device with pinned host weights, and an x86 CPU with AVX-512 BW and VNNI. Unsupported weights, mmap and other backends keep their usual layout.
+
 ## Environment variables
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
+| `LLAMA_MOE_CACHE_WARMUP` | on | `0`: skip preloading experts. Without a profile the cache fills whole layers, front to back |
+| `LLAMA_MOE_CACHE_PROFILE` | unset | `<file>`: restore expert scores and preload hot experts |
+| `LLAMA_MOE_CACHE_PROFILE_OUT` | unset | `<file>`: save expert scores when the main context closes |
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
+| `LLAMA_MOE_CACHE_ADAPTIVE` | off | `admit`: filter promotions; `1`: also tune the CPU quota and threshold during decode, see [Adaptive expert promotion](#adaptive-expert-promotion) |
+| `LLAMA_MOE_CACHE_PREFETCH` | off | `1`: prefetch likely CPU expert weights, see [Next-layer CPU prefetch](#next-layer-cpu-prefetch) |
+| `LLAMA_MOE_CACHE_SPARSE` | off | `1`: pack compatible MXFP4 expert down projections, see [Sparse expert down projections](#sparse-expert-down-projections) |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |
