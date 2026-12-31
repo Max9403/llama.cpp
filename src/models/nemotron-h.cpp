@@ -31,6 +31,7 @@ void llama_model_nemotron_h::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
     ml.get_key(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size, false);
+    hparams.llm_ffn_op = LLM_FFN_RELU_SQR;
 
     switch (hparams.n_layer()) {
         case 52: type = LLM_TYPE_31B_A3_5B; break; // Nemotron-H_MOE 31B
@@ -322,7 +323,7 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
                     model.layers[il].ffn_down_exps,
                     model.layers[il].ffn_exp_probs_b,
                     model.layers[il].ffn_up_exps->ne[2], (int64_t)hparams.n_expert_used(il),
-                    LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+                    hparams.llm_ffn_op, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
                     il,
